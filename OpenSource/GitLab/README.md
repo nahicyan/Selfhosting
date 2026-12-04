@@ -148,6 +148,51 @@ docker compose exec gitlab gitlab-ctl status
 docker compose exec gitlab gitlab-rake gitlab:check SANITIZE=true
 ```
 
+## Troubleshooting
+
+### Email not sending (`Connection refused` to the SMTP host)
+
+Send a test email to see the real error (GitLab sends mail through Sidekiq,
+so normal failures are silent):
+
+```bash
+cd /var/www/docker/gitlab/<domain>
+docker compose exec gitlab gitlab-rails runner 'Notify.test_email("you@example.com", "GitLab test", "test").deliver_now'
+```
+
+If it fails with `Errno::ECONNREFUSED` for your mail host (e.g.
+`mail.example.com` port 587), check what that name resolves to **inside the
+container**:
+
+```bash
+docker compose exec gitlab getent ahosts mail.example.com
+```
+
+If it returns a loopback address (`127.0.1.1` / `127.0.0.1`), GitLab is
+connecting to itself, not to the mail server. This happens when GitLab runs on
+the same host as the mail server (e.g. Mailcow) and the host's `/etc/hosts`
+maps the mail hostname to loopback — the container's DNS lookup is answered
+from the host's `/etc/hosts`. The mail server itself stays healthy, and other
+apps may keep working, so it looks like GitLab broke on its own.
+
+Fix it on the **host** by removing the mail hostname from the loopback lines in
+`/etc/hosts`, leaving only the public-IP entry:
+
+```
+127.0.0.1       localhost localhost.localdomain
+127.0.1.1       mail
+<public-IP>     mail.example.com mail
+```
+
+Then confirm the lookup returns the public IP and re-run the test email. If it
+still shows the old address, run `resolvectl flush-caches` (or, as a last
+resort, `systemctl restart docker`, which restarts every container). If
+cloud-init manages the host, make sure `manage_etc_hosts: false` is set under
+`/etc/cloud/cloud.cfg.d/` so the file isn't rewritten on reboot.
+
+Emails that failed in the meantime aren't retried — resend them (e.g. Admin →
+Users → *user* → send a password reset).
+
 ## References
 
 - [`gitlab-self-hosted-setup-main/`](gitlab-self-hosted-setup-main/) — a

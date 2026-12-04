@@ -54,7 +54,7 @@ https_port="${https_port:-8444}"
 
 read -rp "Enter JVB advertise IPs — comma-separated for NAT/split-horizon (leave blank to skip): " jvb_ips
 
-read -rp "Enable AI transcription (live captions on selected meetings)? [y/N]: " ans_transcription
+read -rp "Enable AI transcription (live captions on selected meetings, transcripts of their breakout rooms)? [y/N]: " ans_transcription
 if [[ "$ans_transcription" =~ ^[Yy]$ && ! -f "$TRANSCRIPTION_SCRIPT" ]]; then
   echo "ERROR: $TRANSCRIPTION_SCRIPT not found."
   exit 1
@@ -68,7 +68,7 @@ echo "==> Timezone : $timezone"
 echo "==> HTTP     : $http_port"
 echo "==> HTTPS    : $https_port"
 [[ -n "$jvb_ips" ]] && echo "==> JVB IPs  : $jvb_ips"
-[[ "$ans_transcription" =~ ^[Yy]$ ]] && echo "==> Captions : AI transcription (provider, key and meetings asked later)"
+[[ "$ans_transcription" =~ ^[Yy]$ ]] && echo "==> Captions : AI transcription (provider, key, meetings, breakout rooms and saving transcripts asked later)"
 echo
 
 # ── Prepare directories ───────────────────────────────────────────────────────
@@ -167,6 +167,8 @@ mkdir -p "$CFG_DIR"/{web/images,web/css,web/lang,prosody/config,prosody/prosody-
 # Since stable-11146 the containers run as uid 1000 instead of root and write to
 # these volumes. Docker would auto-create them as root:root, and web, prosody and
 # jibri then refuse to start ("... is not writable by the container user (uid 1000)").
+# storage/transcripts also holds the saved AI transcripts, when that option is on
+# in jitsi-docker-transcription.sh (mounted into opus-transcriber at /transcripts).
 mkdir -p "$CFG_DIR"/storage/{jibri,prosody,transcripts,web} "$CFG_DIR"/tmp/{web-crontabs,web-load-test}
 sudo chown -R 1000:1000 "$CFG_DIR"/storage "$CFG_DIR"/tmp
 
@@ -246,6 +248,9 @@ fi
 # meetings/provider or disables it. It appends to custom-config.js (so it runs
 # after that file is written) and adds the opus-transcriber service to
 # docker-compose.yml, which the pull and up below then fetch and start.
+# It also asks whether breakout rooms of those meetings are transcribed (Jibri
+# cannot record breakout rooms, so this is their record) and whether to save each
+# meeting's transcript to disk ($CFG_DIR/storage/transcripts/<meeting-id>/transcript.jsonl).
 if [[ "$ans_transcription" =~ ^[Yy]$ ]]; then
   bash "$TRANSCRIPTION_SCRIPT" --install-dir "$INSTALL_DIR" --no-restart
 fi
@@ -304,6 +309,13 @@ echo "    URL: https://$domain"
 echo ""
 echo "    Config dir  : $CFG_DIR"
 echo "    Install dir : $INSTALL_DIR"
+echo "    Recordings  : $CFG_DIR/jibri/recordings"
+if [[ "$ans_transcription" =~ ^[Yy]$ ]] && grep -qx "AI_TRANSCRIPTION_SAVE=true" .env; then
+  echo "    Transcripts : $CFG_DIR/storage/transcripts/<meeting-id>/transcript.jsonl"
+  if grep -qx "AI_TRANSCRIPTION_BREAKOUT=true" .env; then
+    echo "                  breakout rooms included (own meeting ID; see: docker compose logs prosody | grep 'breakout room')"
+  fi
+fi
 echo ""
 echo "    Start   : docker compose -f docker-compose.yml -f etherpad.yml -f jibri.yml -f whiteboard.yml up -d"
 echo "    Stop    : docker compose -f docker-compose.yml -f etherpad.yml -f jibri.yml -f whiteboard.yml down"

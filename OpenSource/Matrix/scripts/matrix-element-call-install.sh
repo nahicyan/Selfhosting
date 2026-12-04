@@ -34,43 +34,8 @@ echo ""
 read -rp "Enter RTC / Element Call backend domain (e.g. rtc.example.com): " rtcdomain
 [[ -z "$rtcdomain" ]] && { echo "RTC domain cannot be empty."; exit 1; }
 
-read -rp "Enter Matrix server name, the part after ':' in user IDs (e.g. matrix.example.com): " servername
-[[ "$servername" =~ ^[A-Za-z0-9.:,-]+$ ]] || { echo "Matrix server name is empty or has invalid characters. Use commas to list several."; exit 1; }
-
 echo "==> RTC domain : $rtcdomain"
-echo "==> Matrix server name : $servername"
 echo
-
-# ── Firewall question ─────────────────────────────────────────────────────────
-# LiveKit runs on the host network, so ufw does filter its ports. 7880 is left
-# out on purpose: only Nginx talks to it, over localhost.
-UFW_RULES=(
-  "7881/tcp|LiveKit SFU TCP"
-  "7882/udp|LiveKit SFU UDP"
-  "50100:50200/udp|LiveKit RTC UDP range"
-)
-ufw_ports=""
-ufw_fix=""
-for rule in "${UFW_RULES[@]}"; do
-  ufw_ports+="${ufw_ports:+, }${rule%%|*}"
-  ufw_fix+="${ufw_fix:+ && }sudo ufw allow ${rule%%|*}"
-done
-
-warnings=()
-_warn() { warnings+=("$1"); echo "WARNING: $1"; }
-
-# Looked up through sudo: Debian leaves /usr/sbin out of a normal user's PATH.
-has_ufw=false
-ans_ufw=""
-if sudo sh -c 'command -v ufw' >/dev/null 2>&1; then
-  has_ufw=true
-  echo "Element Call needs these ports open to the internet:"
-  for rule in "${UFW_RULES[@]}"; do
-    printf '  %-16s %s\n' "${rule%%|*}" "${rule#*|}"
-  done
-  read -rp "Add these ufw rules? Recommended. [Y/n] " ans_ufw
-  echo
-fi
 
 # ── Generate random secrets ─────────────────────────────────────────────────────
 # livekit_key/secret are self-contained to this backend — shared only between
@@ -123,33 +88,25 @@ services:
     image: ghcr.io/element-hq/lk-jwt-service:latest
     container_name: lk-jwt-service
     environment:
-      - LIVEKIT_JWT_BIND=:8070
+      - LIVEKIT_JWT_PORT=8070
       - LIVEKIT_URL=wss://$rtcdomain/livekit/sfu
       - LIVEKIT_KEY=$livekit_key
       - LIVEKIT_SECRET=$livekit_secret
-      # Only these homeservers' users can start calls here (this relies on
-      # room.auto_create: false in livekit.yaml). Users from other homeservers
-      # can still join a call that is already running.
-      - LIVEKIT_FULL_ACCESS_HOMESERVERS=$servername
+      # Grants any homeserver's users full media-relay access. Safe for a
+      # single-homeserver deployment; element-call's own reference compose
+      # (dev-backend-docker-compose.yml) uses the same wildcard value.
+      - LIVEKIT_FULL_ACCESS_HOMESERVERS=*
     ports:
-      - "127.0.0.1:8070:8070"
+      - "8070:8070"
     restart: unless-stopped
 RTCEOF
 
-# ── Open required firewall ports ──────────────────────────────────────────────
-if [[ "$has_ufw" == false ]]; then
-  _warn "ufw is not installed, so no rules were added. If another firewall covers this server, open: $ufw_ports"
-elif [[ "$ans_ufw" =~ ^[Nn]$ ]]; then
-  _warn "ufw rules were skipped, so calls will not connect if ufw is on. Add them with: $ufw_fix"
-else
-  echo "==> Adding ufw rules..."
-  for rule in "${UFW_RULES[@]}"; do
-    sudo ufw allow "${rule%%|*}" comment "${rule#*|}" \
-      || _warn "ufw did not take a rule. Add it with: sudo ufw allow ${rule%%|*}"
-  done
-  if [[ "$(sudo ufw status 2>/dev/null)" != "Status: active"* ]]; then
-    _warn "ufw is inactive, so the rules are saved but nothing is filtered. Allow SSH first, then turn it on: sudo ufw allow OpenSSH && sudo ufw enable"
-  fi
+# ── Open required firewall ports for LiveKit ─────────────────────────────────
+read -rp "Open LiveKit firewall ports via ufw (7881/tcp, 7882/udp, 50100-50200/udp)? [y/N] " ans_ufw
+if [[ "$ans_ufw" =~ ^[Yy]$ ]]; then
+  sudo ufw allow 7881/tcp comment "LiveKit SFU TCP"
+  sudo ufw allow 7882/udp comment "LiveKit SFU UDP"
+  sudo ufw allow 50100:50200/udp comment "LiveKit RTC UDP range"
 fi
 
 # ── Start Element Call backend ──────────────────────────────────────────────────
@@ -202,14 +159,4 @@ echo ""
 echo "  Make sure Synapse's well-known client JSON (written by"
 echo "  matrix-synapse-install.sh) points org.matrix.msc4143.rtc_foci at"
 echo "  https://$rtcdomain/livekit/jwt"
-echo ""
-echo "  Ports needed from the internet: $ufw_ports"
-echo "  If your hosting provider has its own firewall, open them there too."
-if [[ ${#warnings[@]} -gt 0 ]]; then
-  echo ""
-  echo "  Warnings:"
-  for warning in "${warnings[@]}"; do
-    echo "   - $warning"
-  done
-fi
 echo "================================================================"

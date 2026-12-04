@@ -14,13 +14,14 @@
 #   3. Prompts for the speech-to-text provider, API key and model.
 #   4. Prompts for which meetings may be transcribed (room-name patterns) and
 #      whether transcription starts by itself or waits for a moderator.
-#   5. Writes the proxy settings to opus-transcriber/transcriber.env (chmod 600).
-#   6. Injects an opus-transcriber service into docker-compose.yml, so the start/stop
+#   5. Asks whether to save each meeting's transcript to disk.
+#   6. Writes the proxy settings to opus-transcriber/transcriber.env (chmod 600).
+#   7. Injects an opus-transcriber service into docker-compose.yml, so the start/stop
 #      commands from jitsi-docker-install.sh and jitsi-docker-mod.sh pick it up as-is.
-#   7. Writes the Prosody module mod_ai_transcription.lua and adds it to XMPP_MUC_MODULES.
-#   8. Writes the jicofo.transcription block into jicofo/custom-jicofo.conf.
-#   9. Writes the config.transcription block into web/custom-config.js.
-#  10. Optionally restarts the containers so everything takes effect.
+#   8. Writes the Prosody module mod_ai_transcription.lua and adds it to XMPP_MUC_MODULES.
+#   9. Writes the jicofo.transcription block into jicofo/custom-jicofo.conf.
+#  10. Writes the config.transcription block into web/custom-config.js.
+#  11. Optionally restarts the containers so everything takes effect.
 #
 # HOW "SELECTED MEETINGS" WORKS:
 #   Jicofo starts transcription only when the room metadata has BOTH
@@ -36,6 +37,21 @@
 #   While a meeting is transcribed the clients leave peer-to-peer mode, so the
 #   bridge also gets the audio of two-person calls.
 #
+# BREAKOUT ROOMS (optional, AI_TRANSCRIPTION_BREAKOUT):
+#   Breakout rooms live on their own MUC (breakout.<XMPP_DOMAIN>) with random
+#   names, and the client hides the transcription/CC buttons in them. The same
+#   mod_ai_transcription (loaded on the main MUC only) also hooks that MUC: a
+#   breakout room created while its main room is being transcribed gets both
+#   metadata keys at creation, so Jicofo transcribes it from the start. It has
+#   its own meeting ID, so its saved transcript is a separate
+#   <meeting-id>/transcript.jsonl; Prosody logs which main meeting it belongs to:
+#     docker compose logs prosody | grep 'breakout room'
+#
+# BREAKOUT ROOM RECORDING:
+#   Jibri cannot record breakout rooms: the client hides the Record button there,
+#   and Jibri joins by URL while a breakout room has no URL of its own. Use the
+#   saved transcripts above for breakout rooms.
+#
 # Re-running is safe — current values are shown as defaults, and every managed
 # block is marked and replaced in place.
 #
@@ -50,6 +66,15 @@
 #   $CFG_DIR/web/custom-config.js                                  — marked block
 #   $INSTALL_DIR/docker-compose.yml                                — marked opus-transcriber service
 #   $INSTALL_DIR/.env                                              — marked block + XMPP_MUC_MODULES
+#
+# SAVED TRANSCRIPTS (optional):
+#   The proxy's own DUMP_TRANSCRIPTS option writes every transcribed meeting to
+#     $CFG_DIR/storage/transcripts/<meeting-id>/transcript.jsonl
+#   one JSON line per result: {"timestamp":..., "message":{transcription-result}}.
+#   Speakers are participant IDs, not names. Files are only appended to, never
+#   rotated or deleted, and are owned by root (the image has no USER line).
+#   Final text only:
+#     jq -r 'select(.message.is_interim==false) | .message.transcript[0].text' transcript.jsonl
 
 set -euo pipefail
 
@@ -152,6 +177,7 @@ TRANSCRIBER_ENV="$TRANSCRIBER_DIR/transcriber.env"                     # proxy s
 PROSODY_MODULE="$CFG_DIR/prosody/prosody-plugins-custom/mod_ai_transcription.lua"
 JICOFO_CUSTOM="$CFG_DIR/jicofo/custom-jicofo.conf"                     # included by jicofo.conf
 WEB_CUSTOM="$CFG_DIR/web/custom-config.js"                             # appended to config.js
+TRANSCRIPTS_DIR="$CFG_DIR/storage/transcripts"                         # saved transcripts (DUMP_TRANSCRIPTS)
 
 # The same compose file set used by jitsi-docker-install.sh / jitsi-docker-mod.sh.
 COMPOSE_ARGS=(-f docker-compose.yml -f etherpad.yml -f jibri.yml -f whiteboard.yml)
@@ -324,6 +350,7 @@ if [[ "$_action" == "2" ]]; then
   rm -f "$PROSODY_MODULE"
   echo "==> Removed AI transcription from docker-compose.yml, .env, custom-jicofo.conf,"
   echo "    custom-config.js and the Prosody plugins directory."
+  [[ -d "$TRANSCRIPTS_DIR" ]] && echo "    Saved transcripts are kept in $TRANSCRIPTS_DIR."
 
   if [[ -f "$TRANSCRIBER_ENV" ]]; then
     read -rp "Also delete $TRANSCRIBER_ENV (contains your API key)? [y/N]: " ans_del
@@ -418,7 +445,10 @@ echo ""
 #  room name only (the part after the domain in the meeting URL), lowercase.
 #    *              every meeting (still opt-in per meeting unless auto-start is on)
 #    board,*-ai     only the room 'board' and rooms ending in '-ai'
-#  Breakout rooms are not transcribed.
+#  Breakout rooms (optional) follow their main room: one created while the main
+#  room is transcribed is transcribed too, from its start, with its own meeting
+#  ID. The client shows no captions and no transcription button inside breakout
+#  rooms, so there the transcript is only saved on the server.
 # ═══════════════════════════════════════════════════════════════════════════════
 echo "══════════════════════════════════════════════════════"
 echo " Section 2 — Which meetings"
@@ -445,6 +475,20 @@ if [[ "$auto_start" == "true" && ",$rooms," == *",*,"* ]]; then
 fi
 
 echo ""
+echo "    Breakout rooms: a breakout room created while its main meeting is being"
+echo "    transcribed is transcribed too (saved on the server only; the client shows"
+echo "    no captions inside breakout rooms)."
+breakout=$(ask_yn "Also transcribe breakout rooms of the selected meetings?" \
+  "$(env_get "$ENV_FILE" AI_TRANSCRIPTION_BREAKOUT | grep -qx false && echo false || echo true)")
+if [[ "$breakout" == "true" ]] && env_get "$ENV_FILE" ENABLE_BREAKOUT_ROOMS | grep -qix -e false -e 0; then
+  echo "    NOTE: ENABLE_BREAKOUT_ROOMS is off in .env, so there are no breakout rooms to transcribe."
+fi
+# The breakout MUC is 'breakout.<XMPP_DOMAIN>' (docker-jitsi-meet's prosody config).
+xmpp_domain=$(env_get "$ENV_FILE" XMPP_DOMAIN)
+breakout_host="breakout.${xmpp_domain:-meet.jitsi}"
+[[ "$breakout_host" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "ERROR: Unexpected XMPP_DOMAIN in .env: $xmpp_domain"; exit 1; }
+
+echo ""
 interim=$(ask_yn "Show interim captions (words appear while people are still speaking)?" \
   "$(env_get "$ENV_FILE" AI_TRANSCRIPTION_INTERIM | grep -qx true && echo true || echo false)")
 
@@ -454,6 +498,16 @@ read -rp "Spoken-language hint, two letters e.g. en or de ('-' = auto-detect) [$
 lang="${lang:-$cur_lang}"
 [[ "$lang" == "-" ]] && lang=""
 [[ -z "$lang" || "$lang" =~ ^[a-z]{2}$ ]] || { echo "ERROR: Use a two-letter language code."; exit 1; }
+
+echo ""
+echo "    Saved transcripts: each transcribed meeting is also written to"
+echo "    $TRANSCRIPTS_DIR/<meeting-id>/transcript.jsonl"
+save_transcripts=$(ask_yn "Save transcripts to disk on the server?" \
+  "$(env_get "$ENV_FILE" AI_TRANSCRIPTION_SAVE | grep -qx false && echo false || echo true)")
+if [[ "$breakout" == "true" && "$save_transcripts" == "false" ]]; then
+  echo "    WARNING: breakout rooms show no captions, so without saved transcripts"
+  echo "             their transcription is billed but kept nowhere."
+fi
 
 echo ""
 
@@ -484,6 +538,12 @@ echo "==> Writing $TRANSCRIBER_ENV..."
     echo "$key_var=$api_key"
     [[ -n "$model_var" ]] && echo "$model_var=$model"
   fi
+  if [[ "$save_transcripts" == "true" ]]; then
+    echo "# Save each meeting to /transcripts/<meeting-id>/transcript.jsonl"
+    echo "# (mounted from \${CONFIG}/storage/transcripts in docker-compose.yml)."
+    echo "DUMP_TRANSCRIPTS=true"
+    echo "DUMP_BASE_PATH=/transcripts"
+  fi
 } > "$TRANSCRIBER_ENV"
 chmod 600 "$TRANSCRIBER_ENV"
 echo "    Written (chmod 600)."
@@ -503,6 +563,12 @@ echo "    Written (chmod 600)."
 #  9095, 9090 is taken by prometheus.yml) for local testing with wscat.
 # ═══════════════════════════════════════════════════════════════════════════════
 echo "==> Updating docker-compose.yml..."
+# Created here so Docker does not create it as root:root on first start; the
+# install script makes it (owned by uid 1000) on new installs already.
+if [[ ! -d "$TRANSCRIPTS_DIR" ]]; then
+  mkdir -p "$TRANSCRIPTS_DIR" 2>/dev/null || sudo mkdir -p "$TRANSCRIPTS_DIR"
+  chown 1000:1000 "$TRANSCRIPTS_DIR" 2>/dev/null || sudo chown 1000:1000 "$TRANSCRIPTS_DIR"
+fi
 edit_block upsert "$COMPOSE_FILE" "    #" "$(cat <<'EOF'
     # Bridge-based transcription proxy — the JVB streams each participant's Opus
     # audio here; the text goes back to the meeting through the JVB.
@@ -513,6 +579,9 @@ edit_block upsert "$COMPOSE_FILE" "    #" "$(cat <<'EOF'
             - ${CONFIG}/opus-transcriber/transcriber.env
         environment:
             - TZ
+        volumes:
+            # Saved transcripts (DUMP_TRANSCRIPTS in transcriber.env).
+            - ${CONFIG}/storage/transcripts:/transcripts:Z
         ports:
             - '127.0.0.1:${OPUS_TRANSCRIBER_PORT:-9095}:8080'
         healthcheck:
@@ -549,8 +618,10 @@ muc_state=$(muc_modules enable)
 
 env_body="AI_TRANSCRIPTION_ROOMS=$rooms
 AI_TRANSCRIPTION_AUTO_START=$auto_start
+AI_TRANSCRIPTION_BREAKOUT=$breakout
 AI_TRANSCRIPTION_INTERIM=$interim
 AI_TRANSCRIPTION_LANG=$lang
+AI_TRANSCRIPTION_SAVE=$save_transcripts
 # Pin a tag from hub.docker.com/r/jitsi/opus-transcriber-proxy/tags for reproducible upgrades.
 OPUS_TRANSCRIBER_IMAGE=${image:-jitsi/opus-transcriber-proxy:latest}
 OPUS_TRANSCRIBER_PORT=$port"
@@ -586,6 +657,8 @@ cat > "$PROSODY_MODULE" <<EOF
 
 local ROOMS = { ${lua_rooms} };   -- room-name globs, '*' matches anything
 local AUTO_START = ${auto_start};  -- start transcribing as soon as a selected room is created
+local BREAKOUT = ${breakout};      -- breakout rooms follow their main room's transcription
+local BREAKOUT_HOST = '${breakout_host}';
 
 EOF
 
@@ -646,6 +719,54 @@ module:hook('muc-room-created', function(event)
         AUTO_START and 'auto-started' or 'available', room.jid);
 end, -2);
 
+-- Breakout rooms: '<uuid>@breakout.<domain>', a separate MUC with its own meeting
+-- ID. The client hides the transcription and CC buttons there, so nobody can
+-- start it by hand: a breakout room is transcribed from its creation when its
+-- main room is being transcribed at that moment (always the case with
+-- AUTO_START). Breakout room names are random, so the decision comes from the
+-- main room, not from ROOMS.
+local function find_main_room(breakout_jid)
+    local muc = prosody.hosts[module.host] and prosody.hosts[module.host].modules.muc;
+    if not muc then
+        return nil;
+    end
+    for main_room in muc.live_rooms() do
+        local breakouts = main_room._data.breakout_rooms;
+        if breakouts and breakouts[breakout_jid] then
+            return main_room;
+        end
+    end
+    return nil;
+end
+
+if BREAKOUT then
+    util.process_host_module(BREAKOUT_HOST, function(host_module, host)
+        module:log('info', 'AI transcription follows main rooms in breakout rooms on %s', host);
+
+        -- Priority -2: after mod_room_metadata_component (-1) and mod_muc_meeting_id (0).
+        host_module:hook('muc-room-created', function(event)
+            local room = event.room;
+            local main_room = find_main_room(room.jid);
+            local main_meta = main_room and main_room.jitsiMetadata;
+
+            if not main_meta or not main_meta.asyncTranscription
+                    or not (main_meta.recording and main_meta.recording.isTranscribingEnabled) then
+                return;
+            end
+
+            room.jitsiMetadata = room.jitsiMetadata or {};
+            room.jitsiMetadata.asyncTranscription = true;
+            room.jitsiMetadata.recording = { isTranscribingEnabled = true };
+
+            -- Saved transcripts are named by meeting ID: this line ties them to the meeting.
+            module:log('info', 'AI transcription auto-started for breakout room %s (meeting ID %s, "%s") of main room %s (meeting ID %s)',
+                room.jid, tostring(room._data.meetingId),
+                tostring(main_room._data.breakout_rooms[room.jid]),
+                main_room.jid, tostring(main_room._data.meetingId));
+        end, -2);
+    end);
+end
+
 -- Rooms not selected: switch off the 'transcription' permission that
 -- mod_jitsi_permissions puts in a moderator's self-presence.
 local function filter_stanza(stanza)
@@ -688,7 +809,7 @@ end
 EOF
 # Prosody runs as uid 1000 (stable-11146+); readable whatever the umask.
 chmod 644 "$PROSODY_MODULE"
-echo "    Written (rooms: $rooms, auto-start: $auto_start)."
+echo "    Written (rooms: $rooms, auto-start: $auto_start, breakout rooms: $breakout)."
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  SECTION 7 — Jicofo (custom-jicofo.conf)
@@ -765,6 +886,7 @@ echo ""
 # ═══════════════════════════════════════════════════════════════════════════════
 if [[ "$NO_RESTART" == "true" ]]; then
   echo "==> AI transcription configured — it starts with the rest of the stack."
+  [[ "$save_transcripts" == "true" ]] && echo "    Transcripts are saved to $TRANSCRIPTS_DIR."
   exit 0
 fi
 
@@ -780,6 +902,13 @@ echo "    Site        : https://$domain"
 echo "    Provider    : $provider${model:+ ($model)}"
 echo "    Meetings    : $rooms"
 echo "    Auto-start  : $auto_start"
+echo "    Breakouts   : $([[ "$breakout" == "true" ]] && echo "follow their main meeting" || echo "not transcribed")"
+if [[ "$save_transcripts" == "true" ]]; then
+  echo "    Transcripts : $TRANSCRIPTS_DIR/<meeting-id>/transcript.jsonl"
+  echo "                  final text only: jq -r 'select(.message.is_interim==false) | .message.transcript[0].text' transcript.jsonl"
+else
+  echo "    Transcripts : not saved (captions only)"
+fi
 echo ""
 if [[ "$auto_start" == "true" ]]; then
   echo "    Selected meetings are transcribed from the start; a moderator can stop it from the CC menu."
@@ -790,7 +919,7 @@ echo "    Transcription is not available while end-to-end encryption is on."
 echo ""
 echo "    Verify (from $INSTALL_DIR):"
 echo "      docker compose logs -f opus-transcriber"
-echo "      docker compose logs prosody | grep -i 'ai transcription'"
+echo "      docker compose logs prosody | grep -i 'ai transcription'   (breakout rooms: meeting ID -> main meeting)"
 echo "      docker compose logs jicofo | grep -i transcri"
 echo "      docker compose logs jvb | grep -i transcri"
 echo "      wscat -c 'ws://127.0.0.1:$port/transcribe?sessionId=test&sendBack=true'"
