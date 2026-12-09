@@ -1,0 +1,68 @@
+# Nginx Proxy Manager - the reverse proxy and TLS terminator for this host.
+# See README.md.
+#
+# Copied into /var/www/docker/nginx-proxy-manager/<domain>/ by
+# scripts/nginx-proxy-manager-docker-install.sh, which also writes the .env this
+# file reads (NPM_IMAGE, NPM_NETWORK, NPM_ADMIN_LOCAL_PORT, NPM_TZ,
+# NPM_DISABLE_IPV6).
+#
+# This is the "Full Setup" compose from the official docs (SQLite, ./data and
+# ./letsencrypt), with these changes:
+#   - The image is pinned from .env, not :latest. NPM migrates its database on
+#     every start, so a floating tag turns any `pull` into an upgrade nobody
+#     chose, and a backup can only be restored on its own version or newer.
+#   - The admin UI (port 81) is published on 127.0.0.1 only. Ports Docker
+#     publishes bypass ufw, so the docs' '81:81' would put the admin login on
+#     the internet over plain HTTP. Reach it through the proxy host the
+#     installer creates for <domain>, or an SSH tunnel.
+#   - The default network is the external one the installer creates (docs:
+#     "Best Practice: Use a Docker network"). An app joins it and NPM forwards
+#     to <container-name>:<port>, so the app publishes no port at all.
+#   - host.docker.internal points at the host, for services that run on the
+#     host itself and listen on the Docker bridge (see README.md).
+#   - The healthcheck the docs offer as opt-in. The scripts wait on it.
+#   - Rotation for the container's own log (nginx's access logs live in
+#     ./data/logs and NPM rotates those itself).
+#
+# The service name (app) and this filename are a contract: the backup and
+# restore scripts find the instance by docker-compose.yml and address the
+# service by name.
+#
+# Run from the install directory:  docker compose up -d
+
+services:
+  app:
+    image: ${NPM_IMAGE:?set NPM_IMAGE in .env}
+    restart: unless-stopped
+    ports:
+      - "80:80"     # HTTP, and Let's Encrypt HTTP-01 challenges
+      - "443:443"   # HTTPS
+      - "127.0.0.1:${NPM_ADMIN_LOCAL_PORT:-81}:81"   # Admin UI - this host only
+    environment:
+      TZ: ${NPM_TZ:-Etc/UTC}
+      # true only when the host kernel has no IPv6 at all ("Address family not
+      # supported by protocol"). The installer detects this.
+      DISABLE_IPV6: ${NPM_DISABLE_IPV6:-false}
+    volumes:
+      - ./data:/data
+      - ./letsencrypt:/etc/letsencrypt
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "/usr/bin/check-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      # The first start generates keys and creates the database. A start after
+      # a restore can also install Certbot DNS plugins.
+      start_period: 120s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+networks:
+  default:
+    name: ${NPM_NETWORK:-proxy}
+    external: true
