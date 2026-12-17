@@ -28,3 +28,8 @@ OpenSource/Jitsi-Meet/skynet
 OpenSource/Jitsi-Meet/repolist-*.png
 OpenSource/Jitsi-Meet/transcription.txt
 OpenSource/Twenty/twenty
+OpenSource/Twenty/Dialpad_Pilot_Receiver
+OpenSource/Twenty/Twenty_Dialpad_Integration_Staging
+OpenSource/Twenty/custom
+OpenSource/Twenty/receiver.env
+OpenSource/Twenty/dialpad-webhook-nginx.conf

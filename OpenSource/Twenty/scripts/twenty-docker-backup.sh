@@ -72,6 +72,19 @@ _env_get() {  # _env_get <file> <key>
   printf '%s' "$v"
 }
 
+# The image a container runs, as something `docker run` accepts. Under Docker's
+# containerd image store, a container started from a locally built image (such
+# as the custom web app's) records an image ID Docker cannot resolve later, so
+# fall back to the name it was started from.
+_container_image() {  # _container_image <container-id>
+  local ref
+  ref="$(docker inspect -f '{{.Image}}' "$1")"
+  if ! docker image inspect "$ref" >/dev/null 2>&1; then
+    ref="$(docker inspect -f '{{.Config.Image}}' "$1")"
+  fi
+  printf '%s' "$ref"
+}
+
 # Every failure after the snapshot directory exists removes it, so a partial
 # snapshot is never mistaken for a good one during a restore.
 _on_exit() {
@@ -223,7 +236,7 @@ FILES_VOL="$(vol_of server-local-data)"
 # already on this host, so the backup needs nothing from Docker Hub.
 SERVER_CID="$(docker compose ps -aq server 2>/dev/null | head -n1 || true)"
 [ -n "$SERVER_CID" ] || _die "no server container for $DOMAIN - run: cd $INSTANCE_DIR && docker compose up -d"
-HELPER_IMAGE="$(docker inspect -f '{{.Image}}' "$SERVER_CID")"
+HELPER_IMAGE="$(_container_image "$SERVER_CID")"
 TWENTY_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$SERVER_CID")"
 TWENTY_VERSION="$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$HELPER_IMAGE" 2>/dev/null \
   | sed -n 's/^APP_VERSION=//p' | head -n1 || true)"

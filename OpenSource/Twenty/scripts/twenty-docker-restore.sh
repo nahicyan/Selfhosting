@@ -82,6 +82,19 @@ _env_get() {  # _env_get <file> <key> - read, not sourced (see the backup script
   printf '%s' "$v"
 }
 
+# The image a container runs, as something `docker run` accepts. Under Docker's
+# containerd image store, a container started from a locally built image (such
+# as the custom web app's) records an image ID Docker cannot resolve later, so
+# fall back to the name it was started from.
+_container_image() {  # _container_image <container-id>
+  local ref
+  ref="$(docker inspect -f '{{.Image}}' "$1")"
+  if ! docker image inspect "$ref" >/dev/null 2>&1; then
+    ref="$(docker inspect -f '{{.Config.Image}}' "$1")"
+  fi
+  printf '%s' "$ref"
+}
+
 # Upstream's compose file forwards optional variables .env leaves unset, and
 # Compose warns about each one on every call. Blank is what it passes anyway,
 # so set exactly those to blank for this script's own calls. Re-run whenever
@@ -290,7 +303,7 @@ if ! [[ "$TARGET_VERSION" =~ $RELEASE_TAG_PATTERN ]]; then
   TARGET_VERSION=""
   if [ -n "$SERVER_CID" ]; then
     TARGET_VERSION="$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' \
-      "$(docker inspect -f '{{.Image}}' "$SERVER_CID")" 2>/dev/null | sed -n 's/^APP_VERSION=//p' | head -n1 || true)"
+      "$(_container_image "$SERVER_CID")" 2>/dev/null | sed -n 's/^APP_VERSION=//p' | head -n1 || true)"
   fi
 fi
 
@@ -482,7 +495,7 @@ if [ -z "$SERVER_CID" ]; then
   docker compose up --no-start server >/dev/null
   SERVER_CID="$(docker compose ps -aq server | head -n1)"
 fi
-HELPER_IMAGE="$(docker inspect -f '{{.Image}}' "$SERVER_CID")"
+HELPER_IMAGE="$(_container_image "$SERVER_CID")"
 # Emptied in place (dotfiles included) and unpacked as root, which keeps the
 # stored owners: the server runs as uid 1000 and has to write there.
 docker run --rm -i --network none --user 0 --entrypoint sh -v "$FILES_VOL":/data "$HELPER_IMAGE" \

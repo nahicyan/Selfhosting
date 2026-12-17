@@ -11,11 +11,16 @@ repo.
 Twenty/
 ├── README.md
 ├── twenty-nginx.conf            # Reverse proxy template (placeholders: twenty.example.com, 127.0.0.1:3000)
+├── dialpad-webhook-nginx.conf   # dialpad.landivo.com: POST-only to the Dialpad connector's two webhook paths (local only, git-ignored)
 ├── twenty/                      # Upstream source (reference only, git-ignored)
+├── custom/                      # Local only, git-ignored
+│   └── front-patches/           # Changes to Twenty's web app, applied in name order
+│       └── 0001-top-search-bar.patch
 └── scripts/
     ├── twenty-docker-install.sh # Official install path + SERVER_URL, loopback port, Nginx/certbot
     ├── twenty-docker-backup.sh  # Snapshot: database, uploaded files, .env (cron-capable)
-    └── twenty-docker-restore.sh # Restores a snapshot (full recovery, or data only)
+    ├── twenty-docker-restore.sh # Restores a snapshot (full recovery, or data only)
+    └── twenty-docker-custom-front.sh # Builds and applies the patched web app (top search bar)
 ```
 
 Each installed instance lives at `/var/www/docker/twenty/<domain>/` by
@@ -157,6 +162,40 @@ GitHub releases for security fixes.
 To undo an upgrade, set `TAG` back to the old version in `.env`, then restore
 the snapshot you took before it (**Data only**). Starting the old version on
 the migrated database without the restore is not supported.
+
+With a custom web app (below), build it for the new version first, then set
+`TAG` and run **Apply** instead of `docker compose up -d`.
+
+## Custom web app (top search bar)
+
+`custom/front-patches/` holds changes to Twenty's web app.
+`0001-top-search-bar.patch` puts a search bar across the top of every page.
+It opens Twenty's own record search in the side panel, the same as pressing
+`/`. Results come from every object, and a character typed into the bar
+carries over to the search box.
+
+```bash
+./scripts/twenty-docker-custom-front.sh
+```
+
+| Option | What it does |
+|---|---|
+| **1) Build** | Clones Twenty's source at a version, applies the patches and builds the web app with Twenty's own Dockerfile. It writes `twenty-front-<version>-custom.tar.gz` and a `.sha256`. Needs about 8 GB of free memory, so run it on a workstation if the server is smaller, then copy both files over. |
+| **2) Apply** | On the server: unpacks the archive into `<instance>/custom/` and adds `docker-compose.override.yml`. Restarts the server with the official image plus the patched web app, then checks it is serving it. |
+| **3) Remove** | Deletes the override and `custom/`, and goes back to the official image. |
+
+Only the `server` container changes. It is the one that serves the web app.
+`db`, `redis` and `worker` keep the official images. `docker-compose.yml`
+and `.env` are untouched, so backup and restore work as before. A restore to a
+new server brings back data and `.env`, not `custom/`: run **Apply** there
+again.
+
+The patched image is built on the server from `twentycrm/twenty:${TAG}`. It
+refuses to build when the web app was built for another version. So after
+`TAG` changes, `docker compose up` fails before restarting anything until you
+**Apply** a web app built for the new version. A patch that no longer fits a
+new version's code stops **Build** with a message saying which one. Update it
+against that version's source.
 
 ## Backup
 

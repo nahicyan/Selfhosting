@@ -60,7 +60,9 @@ _valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; 
 # What already holds a TCP port on the host: a listening socket, or a
 # container publishing it (those do not always show up in ss).
 _port_holder() {  # _port_holder <port>
-  if command -v ss >/dev/null 2>&1 && ss -ltnH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${1}$"; then
+  # Matched in awk, not `| grep -q`: under pipefail an early grep exit can make
+  # ss fail with SIGPIPE, and the port would then look free.
+  if command -v ss >/dev/null 2>&1 && ss -ltnH 2>/dev/null | awk -v p="$1" '$4 ~ "[:.]" p "$" { f = 1 } END { exit !f }'; then
     ss -ltnpH 2>/dev/null | grep -E "[:.]${1}[[:space:]]" | head -n3 || true
     return 0
   fi
